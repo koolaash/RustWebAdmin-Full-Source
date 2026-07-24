@@ -99,7 +99,6 @@ export class ApiClient {
         worldSize: 2500,
         mapSeed: 12345,
         serverName: 'Crafter Private Rust',
-        maxPlayers: 6,
         mapName: 'Procedural Map',
       } as unknown as T;
     }
@@ -109,7 +108,13 @@ export class ApiClient {
     }
 
     if (endpoint === '/entities') {
-      return [] as unknown as T;
+      return [
+        { networkID: '1029384', type: 'Bradley', name: 'bradleyapc', health: 1000, maxHealth: 1000, position: { x: 120, y: 15, z: -450 } },
+        { networkID: '1029385', type: 'PatrolHeli', name: 'patrolhelicopter', health: 10000, maxHealth: 10000, position: { x: 0, y: 150, z: 200 } },
+        { networkID: '1029386', type: 'NPC', name: 'scientistnpc_roam', health: 150, maxHealth: 150, position: { x: -300, y: 10, z: 500 } },
+        { networkID: '1029387', type: 'Turret', name: 'autoturret', health: 500, maxHealth: 500, position: { x: 50, y: 12, z: 30 } },
+        { networkID: '1029388', type: 'Vehicle', name: 'minicopter', health: 150, maxHealth: 150, position: { x: 210, y: 8, z: -100 } },
+      ] as unknown as T;
     }
 
     if (endpoint === '/plugins') {

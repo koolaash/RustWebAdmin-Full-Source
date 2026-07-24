@@ -1,7 +1,9 @@
 import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { MantineProvider, AppShell, createTheme } from '@mantine/core';
+import { Notifications } from '@mantine/notifications';
 import '@mantine/core/styles.css';
+import '@mantine/notifications/styles.css';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SidebarNav } from './components/Sidebar';
 import { LoginPage } from './pages/LoginPage';
@@ -83,6 +85,7 @@ const ProtectedLayout: React.FC = () => {
 export const App: React.FC = () => {
   return (
     <MantineProvider defaultColorScheme="dark" theme={theme}>
+      <Notifications position="bottom-right" zIndex={2000} />
       <AuthProvider>
         <BrowserRouter>
           <Routes>

@@ -14,10 +14,36 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("RustWebAdmin", "Dream Scripting", "1.0.0")]
+    [Info("RustWebAdmin", "Dream Scripting", "1.2.1")]
     [Description("Dream Rust Admin Panel - Professional Web Administration Backend")]
     public class RustWebAdmin : RustPlugin
     {
+        public static RustWebAdmin Instance { get; private set; }
+
+        public RustWebAdmin()
+        {
+            Instance = this;
+        }
+
+        private void OnServerInitialized()
+        {
+            try
+            {
+                string root = ConVar.Server.rootFolder ?? ".";
+                string targetFile = $"map_{ConVar.Server.worldsize}_{ConVar.Server.seed}.png";
+                
+                bool mapExists = File.Exists(Path.Combine(root, targetFile)) ||
+                                 File.Exists(Path.Combine(Directory.GetCurrentDirectory(), targetFile)) ||
+                                 File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "server", targetFile));
+
+                if (!mapExists)
+                {
+                    ConsoleSystem.Run(ConsoleSystem.Option.Server, "world.rendermap");
+                }
+            }
+            catch {}
+        }
+
         private const string PermAccess = "rustwebadmin.access";
         private const string PermAdmin = "rustwebadmin.admin";
         private const string PermUse = "rustwebadmin.use";
@@ -29,10 +55,68 @@ namespace Oxide.Plugins
         private readonly List<object> _chatHistory = new List<object>();
         private readonly List<string> _consoleLogs = new List<string>();
         private readonly Dictionary<string, SessionInfo> _sessions = new Dictionary<string, SessionInfo>();
+        private readonly Dictionary<string, List<DateTime>> _failedLoginAttempts = new Dictionary<string, List<DateTime>>();
         private readonly Dictionary<ulong, Vector3> _frozenPlayers = new Dictionary<ulong, Vector3>();
         private readonly HashSet<ulong> _godmodePlayers = new HashSet<ulong>();
         private readonly object _lock = new object();
         private Timer _scheduledRestartTimer;
+
+        // --- Security & Rate Limiting Helpers ---
+        private bool IsIpRateLimited(string ip)
+        {
+            lock (_lock)
+            {
+                if (!_failedLoginAttempts.TryGetValue(ip, out var attempts)) return false;
+                DateTime now = DateTime.UtcNow;
+                attempts.RemoveAll(t => (now - t).TotalMinutes > 5);
+                return attempts.Count >= 5;
+            }
+        }
+
+        private void RecordFailedLogin(string ip)
+        {
+            lock (_lock)
+            {
+                if (!_failedLoginAttempts.TryGetValue(ip, out var attempts))
+                {
+                    attempts = new List<DateTime>();
+                    _failedLoginAttempts[ip] = attempts;
+                }
+                attempts.Add(DateTime.UtcNow);
+            }
+        }
+
+        private void ClearFailedLogins(string ip)
+        {
+            lock (_lock)
+            {
+                _failedLoginAttempts.Remove(ip);
+            }
+        }
+
+        private void CleanupExpiredSessions()
+        {
+            lock (_lock)
+            {
+                DateTime now = DateTime.UtcNow;
+                var expiredKeys = _sessions.Where(kv => kv.Value == null || now > kv.Value.ExpiresAt).Select(kv => kv.Key).ToList();
+                foreach (var k in expiredKeys)
+                {
+                    _sessions.Remove(k);
+                }
+            }
+        }
+
+        private string SanitizeConsoleInput(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return string.Empty;
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in input)
+            {
+                if (c >= 32 && c != 127) sb.Append(c);
+            }
+            return sb.ToString().Trim();
+        }
 
         // Static Log Deduplication Trackers across plugin reloads & threads
         private static string _lastConsoleMessage = string.Empty;
@@ -262,11 +346,20 @@ namespace Oxide.Plugins
         // --- API Request Dispatcher ---
         private string HandleApiRequest(HttpListenerContext context)
         {
+            CleanupExpiredSessions();
+
             string path = context.Request.Url.AbsolutePath.ToLowerInvariant();
             string method = context.Request.HttpMethod.ToUpperInvariant();
 
             if (path == "/api/auth/login" && method == "POST")
             {
+                string clientIp = context.Request.RemoteEndPoint?.Address?.ToString() ?? "unknown";
+                if (IsIpRateLimited(clientIp))
+                {
+                    context.Response.StatusCode = 429;
+                    return "{\"success\":false,\"error\":\"Too many failed login attempts. Account locked for 5 minutes.\"}";
+                }
+
                 string body = ReadStream(context.Request.InputStream);
                 var req = Newtonsoft.Json.JsonConvert.DeserializeObject<Dictionary<string, string>>(body);
                 if (req != null && req.TryGetValue("username", out var u) && req.TryGetValue("password", out var p))
@@ -274,12 +367,13 @@ namespace Oxide.Plugins
                     AdminAccount match = _config.Accounts.Find(a => a.Username.Equals(u, StringComparison.OrdinalIgnoreCase) && a.Password == p);
                     if (match != null)
                     {
+                        ClearFailedLogins(clientIp);
                         string token = Guid.NewGuid().ToString("N");
                         lock (_lock)
                         {
                             _sessions[token] = new SessionInfo { Username = match.Username, Role = match.Role, ExpiresAt = DateTime.UtcNow.AddDays(1) };
                         }
-                        LogAudit("Auth", match.Username, "LoginSuccess", context.Request.RemoteEndPoint.Address.ToString());
+                        LogAudit("Auth", match.Username, "LoginSuccess", clientIp);
                         return Newtonsoft.Json.JsonConvert.SerializeObject(new
                         {
                             success = true,
@@ -290,7 +384,9 @@ namespace Oxide.Plugins
                         });
                     }
                 }
-                LogAudit("Auth", "Unknown", "LoginFailed", "Invalid credentials");
+
+                RecordFailedLogin(clientIp);
+                LogAudit("Auth", "Unknown", "LoginFailed", $"IP: {clientIp}");
                 context.Response.StatusCode = 400;
                 return "{\"success\":false,\"error\":\"Invalid credentials\"}";
             }
@@ -581,6 +677,58 @@ namespace Oxide.Plugins
                 });
             }
 
+            if (path == "/api/entities" && method == "GET")
+            {
+                var entityList = new List<object>();
+                try
+                {
+                    if (BaseNetworkable.serverEntities != null)
+                    {
+                        foreach (var ent in BaseNetworkable.serverEntities)
+                        {
+                            if (ent == null || ent.IsDestroyed || ent is BuildingBlock) continue;
+
+                            if (ent is BaseCombatEntity combatEnt)
+                            {
+                                string type = "Other";
+                                if (combatEnt is BaseNpc || combatEnt is NPCPlayer) type = "NPC";
+                                else if (combatEnt is BradleyAPC) type = "Bradley";
+                                else if (combatEnt is PatrolHelicopter) type = "PatrolHeli";
+                                else if (combatEnt is CH47Helicopter) type = "Chinook";
+                                else if (combatEnt is AutoTurret || combatEnt is SamSite) type = "Turret";
+                                else if (combatEnt is BaseVehicle) type = "Vehicle";
+                                else if (combatEnt is SupplyDrop || combatEnt is CargoShip) type = "Event";
+                                else if (combatEnt is StorageContainer || combatEnt is BuildingPrivlidge) type = "Deployable";
+                                else continue;
+
+                                entityList.Add(new
+                                {
+                                    networkID = ent.net?.ID.Value.ToString() ?? "0",
+                                    type = type,
+                                    name = combatEnt.ShortPrefabName ?? "Entity",
+                                    health = Math.Round(combatEnt.health, 1),
+                                    maxHealth = Math.Round(combatEnt.MaxHealth(), 1),
+                                    position = new
+                                    {
+                                        x = combatEnt.transform.position.x,
+                                        y = combatEnt.transform.position.y,
+                                        z = combatEnt.transform.position.z
+                                    }
+                                });
+
+                                if (entityList.Count >= 150) break;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Puts($"Error fetching entities: {ex.Message}");
+                }
+
+                return Newtonsoft.Json.JsonConvert.SerializeObject(new { success = true, data = entityList });
+            }
+
             if (path == "/api/world/event" && method == "POST")
             {
                 string body = ReadStream(context.Request.InputStream);
@@ -590,11 +738,48 @@ namespace Oxide.Plugins
                     eventName = eventName.ToLower();
                     NextTick(() =>
                     {
-                        if (eventName == "cargoship") ConsoleSystem.Run(ConsoleSystem.Option.Server, "cargoship.call");
-                        else if (eventName == "helicopter") ConsoleSystem.Run(ConsoleSystem.Option.Server, "heli.call");
-                        else if (eventName == "chinook") ConsoleSystem.Run(ConsoleSystem.Option.Server, "ch47.call");
-                        else if (eventName == "supplydrop") ConsoleSystem.Run(ConsoleSystem.Option.Server, "supply.call");
-                        else if (eventName == "bradley") ConsoleSystem.Run(ConsoleSystem.Option.Server, "spawn bradleyapc");
+                        try
+                        {
+                            if (eventName == "cargoship" || eventName == "cargo")
+                            {
+                                var cargo = GameManager.server.CreateEntity("assets/content/vehicles/boats/cargoship/cargoshipdynamic1.prefab");
+                                if (cargo == null)
+                                {
+                                    cargo = GameManager.server.CreateEntity("assets/content/vehicles/boats/cargoship/cargoshipdynamic2.prefab");
+                                }
+                                cargo?.Spawn();
+                            }
+                            else if (eventName == "helicopter" || eventName == "heli" || eventName == "patrolheli")
+                            {
+                                ConsoleSystem.Run(ConsoleSystem.Option.Server, "heli.call");
+                            }
+                            else if (eventName == "chinook" || eventName == "ch47")
+                            {
+                                var ch47 = GameManager.server.CreateEntity("assets/prefabs/npc/ch47/ch47scientists.entity.prefab") as CH47Helicopter;
+                                ch47?.Spawn();
+                            }
+                            else if (eventName == "supplydrop" || eventName == "supply")
+                            {
+                                ConsoleSystem.Run(ConsoleSystem.Option.Server, "supply.call");
+                            }
+                            else if (eventName == "bradley")
+                            {
+                                var spawner = UnityEngine.Object.FindObjectOfType<BradleySpawner>();
+                                if (spawner != null)
+                                {
+                                    spawner.SpawnBradley();
+                                }
+                                else
+                                {
+                                    var b = GameManager.server.CreateEntity("assets/prefabs/npc/m2bradley/bradleyapc.prefab") as BradleyAPC;
+                                    b?.Spawn();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Puts($"[RustWebAdmin] Event spawn error: {ex.Message}");
+                        }
                     });
 
                     LogAudit("World", session.Username, "SpawnEvent", eventName);
@@ -1244,61 +1429,95 @@ namespace Oxide.Plugins
                 return Newtonsoft.Json.JsonConvert.SerializeObject(new { success = true, data = stats });
             }
 
+            if (path == "/api/map")
+            {
+                return Newtonsoft.Json.JsonConvert.SerializeObject(new { success = true, data = GetMapPayload() });
+            }
+
             if (path == "/api/players")
             {
                 var list = new List<object>();
-                foreach (var player in BasePlayer.activePlayerList)
-                {
-                    int ping = 0;
-                    float pl = 0f;
-                    try
-                    {
-                        if (player.net?.connection != null && Network.Net.sv != null)
-                        {
-                            var conn = player.net.connection;
-                            ping = Network.Net.sv.GetAveragePing(conn);
+                var processedSteamIds = new HashSet<string>();
 
-                            var lossProp = conn.GetType().GetProperty("packetLoss") ?? conn.GetType().GetProperty("PacketLoss");
-                            if (lossProp != null)
+                // 1. Active Players
+                if (BasePlayer.activePlayerList != null)
+                {
+                    foreach (var player in BasePlayer.activePlayerList)
+                    {
+                        if (player == null) continue;
+                        processedSteamIds.Add(player.UserIDString);
+
+                        int ping = 0;
+                        float pl = 0f;
+                        try
+                        {
+                            if (player.net?.connection != null && Network.Net.sv != null)
                             {
-                                pl = Convert.ToSingle(lossProp.GetValue(conn, null));
-                            }
-                            else
-                            {
-                                var lossMethod = Network.Net.sv.GetType().GetMethod("GetAverageLoss");
-                                if (lossMethod != null)
+                                var conn = player.net.connection;
+                                ping = Network.Net.sv.GetAveragePing(conn);
+
+                                var lossProp = conn.GetType().GetProperty("packetLoss") ?? conn.GetType().GetProperty("PacketLoss");
+                                if (lossProp != null)
                                 {
-                                    pl = Convert.ToSingle(lossMethod.Invoke(Network.Net.sv, new object[] { conn }));
+                                    pl = Convert.ToSingle(lossProp.GetValue(conn, null));
                                 }
                             }
                         }
-                    }
-                    catch {}
+                        catch {}
 
-                    bool isGod = _godmodePlayers.Contains(player.userID);
-                    try
-                    {
-                        var godRes = Interface.Call("IsGod", player.userID);
-                        if (godRes is bool g && g) isGod = true;
-                    }
-                    catch {}
+                        bool isGod = _godmodePlayers.Contains(player.userID);
+                        try
+                        {
+                            var godRes = Interface.Call("IsGod", player.userID);
+                            if (godRes is bool g && g) isGod = true;
+                        }
+                        catch {}
 
-                    list.Add(new
-                    {
-                        steamID = player.UserIDString,
-                        name = player.displayName,
-                        ip = player.net?.connection?.ipaddress ?? "0.0.0.0",
-                        ping = ping,
-                        pl = Math.Round(pl, 1),
-                        health = player.health,
-                        maxHealth = player.MaxHealth(),
-                        isConnected = true,
-                        isSleeping = player.IsSleeping(),
-                        isAdmin = player.IsAdmin,
-                        isGod = isGod,
-                        position = new { x = player.transform.position.x, y = player.transform.position.y, z = player.transform.position.z }
-                    });
+                        list.Add(new
+                        {
+                            steamID = player.UserIDString,
+                            name = player.displayName,
+                            ip = player.net?.connection?.ipaddress ?? "0.0.0.0",
+                            ping = ping,
+                            pl = Math.Round(pl, 1),
+                            health = player.health,
+                            maxHealth = player.MaxHealth(),
+                            isConnected = true,
+                            isSleeping = player.IsSleeping(),
+                            isAdmin = player.IsAdmin,
+                            isGod = isGod,
+                            position = new { x = player.transform.position.x, y = player.transform.position.y, z = player.transform.position.z }
+                        });
+                    }
                 }
+
+                // 2. Sleeping Players
+                if (BasePlayer.sleepingPlayerList != null)
+                {
+                    foreach (var player in BasePlayer.sleepingPlayerList)
+                    {
+                        if (player == null || processedSteamIds.Contains(player.UserIDString)) continue;
+                        processedSteamIds.Add(player.UserIDString);
+
+                        bool isGod = _godmodePlayers.Contains(player.userID);
+                        list.Add(new
+                        {
+                            steamID = player.UserIDString,
+                            name = player.displayName,
+                            ip = "Offline",
+                            ping = 0,
+                            pl = 0f,
+                            health = player.health,
+                            maxHealth = player.MaxHealth(),
+                            isConnected = false,
+                            isSleeping = true,
+                            isAdmin = player.IsAdmin,
+                            isGod = isGod,
+                            position = new { x = player.transform.position.x, y = player.transform.position.y, z = player.transform.position.z }
+                        });
+                    }
+                }
+
                 return Newtonsoft.Json.JsonConvert.SerializeObject(new { success = true, data = list });
             }
 
@@ -1352,7 +1571,265 @@ namespace Oxide.Plugins
                 }
             }
 
+            if (path == "/api/world/status" && method == "GET")
+            {
+                int cargoCount = 0;
+                int heliCount = 0;
+                int bradleyCount = 0;
+                int chinookCount = 0;
+                int supplyCount = 0;
+
+                try
+                {
+                    cargoCount = UnityEngine.Object.FindObjectsOfType<CargoShip>()?.Length ?? 0;
+                }
+                catch {}
+
+                try
+                {
+                    heliCount = UnityEngine.Object.FindObjectsOfType<PatrolHelicopter>()?.Length ?? 0;
+                }
+                catch {}
+
+                try
+                {
+                    bradleyCount = UnityEngine.Object.FindObjectsOfType<BradleyAPC>()?.Length ?? 0;
+                }
+                catch {}
+
+                try
+                {
+                    chinookCount = UnityEngine.Object.FindObjectsOfType<CH47Helicopter>()?.Length ?? 0;
+                }
+                catch {}
+
+                try
+                {
+                    supplyCount = UnityEngine.Object.FindObjectsOfType<SupplyDrop>()?.Length ?? 0;
+                }
+                catch {}
+
+                var worldData = new
+                {
+                    activeCargoShips = cargoCount,
+                    activeHelicopters = heliCount,
+                    activeBradleys = bradleyCount,
+                    activeChinooks = chinookCount,
+                    activeSupplyDrops = supplyCount
+                };
+
+                return Newtonsoft.Json.JsonConvert.SerializeObject(new { success = true, data = worldData });
+            }
+
+            if (path == "/api/world/event" && method == "POST")
+            {
+                string body = ReadStream(context.Request.InputStream);
+                var req = Newtonsoft.Json.JsonConvert.DeserializeObject<Dictionary<string, string>>(body);
+                if (req != null && req.TryGetValue("eventName", out var evtName))
+                {
+                    NextTick(() =>
+                    {
+                        try
+                        {
+                            switch (evtName.ToLower())
+                            {
+                                case "cargoship":
+                                case "cargo":
+                                    var cargo = GameManager.server.CreateEntity("assets/content/vehicles/boats/cargoship/cargoshiptest.prefab");
+                                    if (cargo == null)
+                                    {
+                                        cargo = GameManager.server.CreateEntity("assets/content/vehicles/boats/cargoship/cargoshiptest.prefab");
+                                    }
+                                    cargo?.Spawn();
+                                    break;
+                                case "patrolheli":
+                                case "heli":
+                                    ConsoleSystem.Run(ConsoleSystem.Option.Server, "heli.call");
+                                    break;
+                                case "bradley":
+                                    var spawner = UnityEngine.Object.FindObjectOfType<BradleySpawner>();
+                                    if (spawner != null)
+                                    {
+                                        spawner.SpawnBradley();
+                                    }
+                                    else
+                                    {
+                                        var b = GameManager.server.CreateEntity("assets/prefabs/npc/m2bradley/bradleyapc.prefab") as BradleyAPC;
+                                        b?.Spawn();
+                                    }
+                                    break;
+                                case "supplydrop":
+                                case "supply":
+                                    ConsoleSystem.Run(ConsoleSystem.Option.Server, "supply.call");
+                                    break;
+                                case "ch47":
+                                case "chinook":
+                                    var ch47 = GameManager.server.CreateEntity("assets/prefabs/npc/ch47/ch47scientists.entity.prefab") as CH47Helicopter;
+                                    ch47?.Spawn();
+                                    break;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            Puts($"[RustWebAdmin] Event spawn error: {ex.Message}");
+                        }
+                    });
+                    LogAudit("World", session.Username, "SpawnEvent", evtName);
+                    return Newtonsoft.Json.JsonConvert.SerializeObject(new { success = true, message = $"Triggered {evtName}" });
+                }
+            }
+
+            if (path == "/api/world/clean-items" && method == "POST")
+            {
+                NextTick(() =>
+                {
+                    try
+                    {
+                        var dropped = UnityEngine.Object.FindObjectsOfType<WorldItem>();
+                        if (dropped != null)
+                        {
+                            foreach (var item in dropped)
+                            {
+                                if (item != null && !item.IsDestroyed)
+                                {
+                                    item.Kill();
+                                }
+                            }
+                        }
+                    }
+                    catch {}
+                });
+                LogAudit("World", session.Username, "CleanItems", "Cleared dropped items");
+                return Newtonsoft.Json.JsonConvert.SerializeObject(new { success = true, message = "Cleared dropped items in world" });
+            }
+
             return "{\"success\":true}";
+        }
+
+        private static byte[] _cachedDownloadedMapBytes = null;
+
+        private byte[] GetRustServerMapBytes()
+        {
+            try
+            {
+                // 1. Try MapImage.Get() from Assembly-CSharp
+                var mapImageType = Type.GetType("MapImage, Assembly-CSharp") ?? Type.GetType("MapImage");
+                if (mapImageType != null)
+                {
+                    var getMethod = mapImageType.GetMethod("Get", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static, null, new Type[0], null)
+                                 ?? mapImageType.GetMethod("Get", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+                    if (getMethod != null)
+                    {
+                        var result = getMethod.Invoke(null, null);
+                        if (result is byte[] bytes && bytes.Length > 0) return bytes;
+                    }
+                }
+
+                // 2. Try MapRender
+                var mapRenderType = Type.GetType("MapRender, Assembly-CSharp") ?? Type.GetType("MapRender");
+                if (mapRenderType != null)
+                {
+                    var renderMethod = mapRenderType.GetMethod("Render", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+                                    ?? mapRenderType.GetMethod("Get", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+                    if (renderMethod != null)
+                    {
+                        var result = renderMethod.Invoke(null, null);
+                        if (result is byte[] bytes && bytes.Length > 0) return bytes;
+                    }
+                }
+
+                // 3. Disk fallback (Rust world.rendermap output)
+                string root = ConVar.Server.rootFolder ?? ".";
+                string fileName = $"map_{ConVar.Server.worldsize}_{ConVar.Server.seed}.png";
+                string[] candidateFiles = new string[]
+                {
+                    Path.Combine(root, fileName),
+                    Path.Combine(Directory.GetCurrentDirectory(), "server", fileName),
+                    Path.Combine(Directory.GetCurrentDirectory(), fileName),
+                    Path.Combine(root, "map.png"),
+                    Path.Combine(root, "map.jpg"),
+                    Path.Combine(root, "maps", fileName)
+                };
+                foreach (var path in candidateFiles)
+                {
+                    if (File.Exists(path))
+                    {
+                        byte[] b = File.ReadAllBytes(path);
+                        if (b.Length > 0) return b;
+                    }
+                }
+
+                // Dynamic file scan for map_*.png in server directory
+                try
+                {
+                    string searchDir = Directory.Exists(root) ? root : Directory.GetCurrentDirectory();
+                    var foundFiles = Directory.GetFiles(searchDir, "map_*.png", SearchOption.AllDirectories);
+                    if (foundFiles != null && foundFiles.Length > 0)
+                    {
+                        var latestFile = foundFiles.OrderByDescending(f => new FileInfo(f).LastWriteTime).First();
+                        byte[] b = File.ReadAllBytes(latestFile);
+                        if (b.Length > 0) return b;
+                    }
+                }
+                catch {}
+
+                // 4. Download directly from Rust website / RustMaps server
+                if (_cachedDownloadedMapBytes != null && _cachedDownloadedMapBytes.Length > 0)
+                {
+                    return _cachedDownloadedMapBytes;
+                }
+
+                string[] urlsToDownload = new string[]
+                {
+                    $"https://image.rustmaps.com/map/{ConVar.Server.worldsize}_{ConVar.Server.seed}.png",
+                    $"https://maps.rustmaps.com/map/{ConVar.Server.worldsize}_{ConVar.Server.seed}.png"
+                };
+
+                foreach (var url in urlsToDownload)
+                {
+                    try
+                    {
+                        using (var wc = new System.Net.WebClient())
+                        {
+                            wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+                            byte[] downloaded = wc.DownloadData(url);
+                            if (downloaded != null && downloaded.Length > 1000)
+                            {
+                                _cachedDownloadedMapBytes = downloaded;
+                                try
+                                {
+                                    string savePath = Path.Combine(root, fileName);
+                                    File.WriteAllBytes(savePath, downloaded);
+                                }
+                                catch {}
+                                return downloaded;
+                            }
+                        }
+                    }
+                    catch {}
+                }
+            }
+            catch {}
+            return null;
+        }
+
+        private object GetMapPayload()
+        {
+            byte[] mapBytes = GetRustServerMapBytes();
+            string base64Map = mapBytes != null ? Convert.ToBase64String(mapBytes) : null;
+            string levelUrl = null;
+            try { levelUrl = ConVar.Server.levelurl; } catch {}
+
+            return new
+            {
+                worldSize = ConVar.Server.worldsize,
+                mapSeed = ConVar.Server.seed,
+                mapName = ConVar.Server.level,
+                levelUrl = levelUrl,
+                imageUrl = !string.IsNullOrEmpty(levelUrl) ? levelUrl : $"https://image.rustmaps.com/map/{ConVar.Server.worldsize}_{ConVar.Server.seed}.png",
+                jpgBase64 = base64Map,
+                pngBase64 = base64Map
+            };
         }
 
         private List<object> GetContainerItems(ItemContainer container)
@@ -1483,14 +1960,31 @@ namespace Oxide.Plugins
                 try
                 {
                     ctx.Response.AddHeader("Access-Control-Allow-Origin", "*");
-                    ctx.Response.AddHeader("Access-Control-Allow-Methods", "*");
-                    ctx.Response.AddHeader("Access-Control-Allow-Headers", "*");
+                    ctx.Response.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+                    ctx.Response.AddHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+                    ctx.Response.AddHeader("X-Content-Type-Options", "nosniff");
+                    ctx.Response.AddHeader("X-Frame-Options", "DENY");
+                    ctx.Response.AddHeader("X-XSS-Protection", "1; mode=block");
 
                     if (ctx.Request.HttpMethod == "OPTIONS")
                     {
                         ctx.Response.StatusCode = 200;
                         ctx.Response.Close();
                         return;
+                    }
+
+                    string rawPath = ctx.Request.Url.AbsolutePath;
+                    if (rawPath == "/api/map.png" || rawPath == "/api/map/image")
+                    {
+                        byte[] mapBytes = Instance?.GetRustServerMapBytes();
+                        if (mapBytes != null && mapBytes.Length > 0)
+                        {
+                            ctx.Response.ContentType = "image/png";
+                            ctx.Response.ContentLength64 = mapBytes.Length;
+                            ctx.Response.OutputStream.Write(mapBytes, 0, mapBytes.Length);
+                            ctx.Response.OutputStream.Close();
+                            return;
+                        }
                     }
 
                     string res = _handler(ctx);

@@ -82,7 +82,7 @@ export const PluginsPage: React.FC = () => {
 
       <Card shadow="sm" padding="lg" radius="md" withBorder style={{ backgroundColor: '#1a1b1e' }}>
         <ScrollArea style={{ width: '100%' }}>
-          <Table verticalSpacing="sm" minWidth={800}>
+          <Table verticalSpacing="sm" style={{ minWidth: 800 }}>
             <Table.Thead>
               <Table.Tr>
                 <Table.Th style={{ color: '#aaa' }}>Plugin Name</Table.Th>

@@ -183,16 +183,121 @@ export const PlayersPage: React.FC = () => {
     }
   };
 
-  const filteredActive = players.filter(
+  const searchFiltered = players.filter(
     (p) => p.name.toLowerCase().includes(search.toLowerCase()) || p.steamID.includes(search)
   );
 
+  const activePlayers = searchFiltered.filter((p) => p.isConnected && !p.isSleeping);
+  const sleepingPlayers = searchFiltered.filter((p) => !p.isConnected || p.isSleeping);
+
   const playerSelectData = players.map((p) => ({
     value: p.steamID,
-    label: `${p.name} (${p.isConnected ? 'Online' : 'Sleeping'})`,
+    label: `${p.name} (${p.isConnected && !p.isSleeping ? 'Online' : 'Sleeping'})`,
   }));
 
   const adminSteamIdSet = new HashSetCustom(adminUsers.map((a) => a.steamID));
+
+  const renderPlayerRow = (player: Player) => {
+    const pingVal = player.ping ?? 0;
+    const posStr = player.position
+      ? `${Math.round(player.position.x)}, ${Math.round(player.position.y)}, ${Math.round(player.position.z)}`
+      : 'N/A';
+    const isServerAdmin = adminSteamIdSet.has(player.steamID) || player.isAdmin;
+
+    return (
+      <Table.Tr key={player.steamID}>
+        <Table.Td style={{ color: '#fff', fontWeight: 600 }}>{player.name}</Table.Td>
+        <Table.Td style={{ color: '#aaa' }}>{player.steamID}</Table.Td>
+        <Table.Td style={{ color: '#e67e22', fontFamily: 'monospace', fontSize: 13 }}>{posStr}</Table.Td>
+        <Table.Td style={{ color: '#fff' }}>{Math.round(player.health)} / {player.maxHealth}</Table.Td>
+        <Table.Td>
+          {player.isConnected ? (
+            <Group gap={4}>
+              <IconWifi size={14} color={pingVal < 80 ? '#22c55e' : pingVal < 150 ? '#f59e0b' : '#ef4444'} />
+              <Text size="sm" c={pingVal < 80 ? 'green' : pingVal < 150 ? 'yellow' : 'red'} fw={600}>
+                {pingVal} ms
+              </Text>
+            </Group>
+          ) : (
+            <Text size="sm" c="dimmed">Offline</Text>
+          )}
+        </Table.Td>
+        <Table.Td>
+          <Group gap={4}>
+            <Badge color={player.isConnected && !player.isSleeping ? 'green' : 'gray'}>
+              {player.isConnected && !player.isSleeping ? 'Online' : 'Sleeping'}
+            </Badge>
+            {player.isGod && (
+              <Badge color="yellow" variant="filled">
+                GOD MODE
+              </Badge>
+            )}
+            {isServerAdmin && (
+              <Badge color="purple" variant="filled">
+                ADMIN
+              </Badge>
+            )}
+          </Group>
+        </Table.Td>
+        <Table.Td>
+          <Menu shadow="md" width={190}>
+            <Menu.Target>
+              <ActionIcon variant="subtle" color="gray">
+                <IconDotsVertical size={16} />
+              </ActionIcon>
+            </Menu.Target>
+            <Menu.Dropdown>
+              <Menu.Item leftSection={<IconMapPin size={14} />} color="orange" onClick={() => { setTpSourceSteamId(player.steamID); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>
+                Teleport Player...
+              </Menu.Item>
+
+              {player.isGod ? (
+                <Menu.Item leftSection={<IconShieldOff size={14} />} color="red" onClick={() => handleAction(player.steamID, 'ungod')}>
+                  Remove God Mode
+                </Menu.Item>
+              ) : (
+                <Menu.Item leftSection={<IconShield size={14} />} color="yellow" onClick={() => handleAction(player.steamID, 'god')}>
+                  Give God Mode
+                </Menu.Item>
+              )}
+
+              {isServerAdmin ? (
+                <Menu.Item leftSection={<IconUserMinus size={14} />} color="orange" onClick={() => handleAdminAction(player.steamID, 'remove')}>
+                  Revoke Admin
+                </Menu.Item>
+              ) : (
+                <Menu.Item leftSection={<IconUserCheck size={14} />} color="grape" onClick={() => handleAdminAction(player.steamID, 'add_owner', player.name, 'Admin Granted')}>
+                  Grant Server Admin
+                </Menu.Item>
+              )}
+
+              <Menu.Item leftSection={<IconHeart size={14} />} onClick={() => handleAction(player.steamID, 'heal')}>
+                Heal Player
+              </Menu.Item>
+              <Menu.Item leftSection={<IconRefresh size={14} />} onClick={() => handleAction(player.steamID, 'recover')}>
+                Recover (Revive HP)
+              </Menu.Item>
+              <Menu.Item leftSection={<IconSnowflake size={14} />} color="cyan" onClick={() => handleAction(player.steamID, 'freeze')}>
+                Freeze Player
+              </Menu.Item>
+              <Menu.Item leftSection={<IconSun size={14} />} color="yellow" onClick={() => handleAction(player.steamID, 'unfreeze')}>
+                Unfreeze Player
+              </Menu.Item>
+              <Menu.Item leftSection={<IconVolumeOff size={14} />} onClick={() => handleAction(player.steamID, 'mute')}>
+                Toggle Mute
+              </Menu.Item>
+              <Menu.Item leftSection={<IconUserMinus size={14} />} color="orange" onClick={() => handleAction(player.steamID, 'kick')}>
+                Kick Player
+              </Menu.Item>
+              <Menu.Item leftSection={<IconBan size={14} />} color="red" onClick={() => openBanModal(player)}>
+                Ban Player
+              </Menu.Item>
+            </Menu.Dropdown>
+          </Menu>
+        </Table.Td>
+      </Table.Tr>
+    );
+  };
 
   return (
     <Stack gap="lg">
@@ -281,9 +386,15 @@ export const PlayersPage: React.FC = () => {
         </SimpleGrid>
       </Card>
 
-      {/* Online / Sleeping Players Section */}
+      {/* Online Players Section */}
       <Card shadow="sm" padding="lg" radius="md" withBorder style={{ backgroundColor: '#1a1b1e' }}>
-        <Title order={4} c="white" mb="md">Active & Sleeping Players ({filteredActive.length})</Title>
+        <Group justify="space-between" mb="md">
+          <Group gap="xs">
+            <Badge color="green" size="lg" variant="filled">Online</Badge>
+            <Title order={4} c="white">Active Players ({activePlayers.length})</Title>
+          </Group>
+        </Group>
+
         <Table verticalSpacing="sm">
           <Table.Thead>
             <Table.Tr>
@@ -297,103 +408,50 @@ export const PlayersPage: React.FC = () => {
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {filteredActive.map((player) => {
-              const pingVal = player.ping ?? 0;
-              const posStr = player.position
-                ? `${Math.round(player.position.x)}, ${Math.round(player.position.y)}, ${Math.round(player.position.z)}`
-                : 'N/A';
-              const isServerAdmin = adminSteamIdSet.has(player.steamID) || player.isAdmin;
+            {activePlayers.length === 0 ? (
+              <Table.Tr>
+                <Table.Td colSpan={7} style={{ textAlign: 'center', color: '#888', padding: '20px' }}>
+                  No active players online.
+                </Table.Td>
+              </Table.Tr>
+            ) : (
+              activePlayers.map(renderPlayerRow)
+            )}
+          </Table.Tbody>
+        </Table>
+      </Card>
 
-              return (
-                <Table.Tr key={player.steamID}>
-                  <Table.Td style={{ color: '#fff', fontWeight: 600 }}>{player.name}</Table.Td>
-                  <Table.Td style={{ color: '#aaa' }}>{player.steamID}</Table.Td>
-                  <Table.Td style={{ color: '#e67e22', fontFamily: 'monospace', fontSize: 13 }}>{posStr}</Table.Td>
-                  <Table.Td style={{ color: '#fff' }}>{Math.round(player.health)} / {player.maxHealth}</Table.Td>
-                  <Table.Td>
-                    <Group gap={4}>
-                      <IconWifi size={14} color={pingVal < 80 ? '#22c55e' : pingVal < 150 ? '#f59e0b' : '#ef4444'} />
-                      <Text size="sm" c={pingVal < 80 ? 'green' : pingVal < 150 ? 'yellow' : 'red'} fw={600}>
-                        {pingVal} ms
-                      </Text>
-                    </Group>
-                  </Table.Td>
-                  <Table.Td>
-                    <Group gap={4}>
-                      <Badge color={player.isConnected ? 'green' : 'gray'}>
-                        {player.isConnected ? 'Online' : 'Sleeping'}
-                      </Badge>
-                      {player.isGod && (
-                        <Badge color="yellow" variant="filled">
-                          GOD MODE
-                        </Badge>
-                      )}
-                      {isServerAdmin && (
-                        <Badge color="purple" variant="filled">
-                          ADMIN
-                        </Badge>
-                      )}
-                    </Group>
-                  </Table.Td>
-                  <Table.Td>
-                    <Menu shadow="md" width={190}>
-                      <Menu.Target>
-                        <ActionIcon variant="subtle" color="gray">
-                          <IconDotsVertical size={16} />
-                        </ActionIcon>
-                      </Menu.Target>
-                      <Menu.Dropdown>
-                        <Menu.Item leftSection={<IconMapPin size={14} />} color="orange" onClick={() => { setTpSourceSteamId(player.steamID); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>
-                          Teleport Player...
-                        </Menu.Item>
+      {/* Sleeping Players Section */}
+      <Card shadow="sm" padding="lg" radius="md" withBorder style={{ backgroundColor: '#1a1b1e' }}>
+        <Group justify="space-between" mb="md">
+          <Group gap="xs">
+            <Badge color="gray" size="lg" variant="filled">Sleeping</Badge>
+            <Title order={4} c="white">Sleeping Players ({sleepingPlayers.length})</Title>
+          </Group>
+        </Group>
 
-                        {player.isGod ? (
-                          <Menu.Item leftSection={<IconShieldOff size={14} />} color="red" onClick={() => handleAction(player.steamID, 'ungod')}>
-                            Remove God Mode
-                          </Menu.Item>
-                        ) : (
-                          <Menu.Item leftSection={<IconShield size={14} />} color="yellow" onClick={() => handleAction(player.steamID, 'god')}>
-                            Give God Mode
-                          </Menu.Item>
-                        )}
-
-                        {isServerAdmin ? (
-                          <Menu.Item leftSection={<IconUserMinus size={14} />} color="orange" onClick={() => handleAdminAction(player.steamID, 'remove')}>
-                            Revoke Admin
-                          </Menu.Item>
-                        ) : (
-                          <Menu.Item leftSection={<IconUserCheck size={14} />} color="grape" onClick={() => handleAdminAction(player.steamID, 'add_owner', player.name, 'Admin Granted')}>
-                            Grant Server Admin
-                          </Menu.Item>
-                        )}
-
-                        <Menu.Item leftSection={<IconHeart size={14} />} onClick={() => handleAction(player.steamID, 'heal')}>
-                          Heal Player
-                        </Menu.Item>
-                        <Menu.Item leftSection={<IconRefresh size={14} />} onClick={() => handleAction(player.steamID, 'recover')}>
-                          Recover (Revive HP)
-                        </Menu.Item>
-                        <Menu.Item leftSection={<IconSnowflake size={14} />} color="cyan" onClick={() => handleAction(player.steamID, 'freeze')}>
-                          Freeze Player
-                        </Menu.Item>
-                        <Menu.Item leftSection={<IconSun size={14} />} color="yellow" onClick={() => handleAction(player.steamID, 'unfreeze')}>
-                          Unfreeze Player
-                        </Menu.Item>
-                        <Menu.Item leftSection={<IconVolumeOff size={14} />} onClick={() => handleAction(player.steamID, 'mute')}>
-                          Toggle Mute
-                        </Menu.Item>
-                        <Menu.Item leftSection={<IconUserMinus size={14} />} color="orange" onClick={() => handleAction(player.steamID, 'kick')}>
-                          Kick Player
-                        </Menu.Item>
-                        <Menu.Item leftSection={<IconBan size={14} />} color="red" onClick={() => openBanModal(player)}>
-                          Ban Player
-                        </Menu.Item>
-                      </Menu.Dropdown>
-                    </Menu>
-                  </Table.Td>
-                </Table.Tr>
-              );
-            })}
+        <Table verticalSpacing="sm">
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th style={{ color: '#aaa' }}>Player</Table.Th>
+              <Table.Th style={{ color: '#aaa' }}>SteamID</Table.Th>
+              <Table.Th style={{ color: '#aaa' }}>Position (X, Y, Z)</Table.Th>
+              <Table.Th style={{ color: '#aaa' }}>Health</Table.Th>
+              <Table.Th style={{ color: '#aaa' }}>Ping</Table.Th>
+              <Table.Th style={{ color: '#aaa' }}>Status</Table.Th>
+              <Table.Th style={{ color: '#aaa' }}>Actions</Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            {sleepingPlayers.length === 0 ? (
+              <Table.Tr>
+                <Table.Td colSpan={7} style={{ textAlign: 'center', color: '#888', padding: '20px' }}>
+                  No sleeping players found.
+                </Table.Td>
+              </Table.Tr>
+            ) : (
+              sleepingPlayers.map(renderPlayerRow)
+            )}
           </Table.Tbody>
         </Table>
       </Card>

@@ -77,3 +77,11 @@ export interface AuditLog {
   action: string;
   details: string;
 }
+
+export interface ChatMessage {
+  username: string;
+  message: string;
+  timestamp: number;
+  channel?: string;
+  steamID?: string;
+}

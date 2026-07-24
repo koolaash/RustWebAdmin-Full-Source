@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Select, Group, Title, Card, Stack, Text, SimpleGrid, Badge, Button, Modal, NumberInput, TextInput, ActionIcon, Tooltip } from '@mantine/core';
-import { IconTrash, IconPlus, IconRefresh, IconShield, IconShirt, IconBackpack, IconBriefcase, IconX } from '@tabler/icons-react';
+import { IconTrash, IconPlus, IconRefresh, IconShield, IconShirt, IconBackpack, IconBriefcase } from '@tabler/icons-react';
 import { ApiClient } from '../api/client';
 import type { Player, PlayerInventory, InventoryItem, BackpackInfo } from '../types/api';
 

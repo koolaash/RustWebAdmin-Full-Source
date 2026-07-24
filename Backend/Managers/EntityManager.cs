@@ -21,6 +21,8 @@ namespace Oxide.Plugins.RustWebAdminManagers
 
             foreach (var ent in BaseNetworkable.serverEntities)
             {
+                if (ent == null || ent.IsDestroyed || ent is BuildingBlock) continue;
+
                 if (ent is BaseCombatEntity combatEnt)
                 {
                     string type = DetermineType(combatEnt);
@@ -29,7 +31,7 @@ namespace Oxide.Plugins.RustWebAdminManagers
 
                     list.Add(new EntityDTO
                     {
-                        NetworkID = ent.net.ID.ToString(),
+                        NetworkID = ent.net?.ID.Value.ToString() ?? "0",
                         Type = type,
                         Name = combatEnt.ShortPrefabName,
                         Health = combatEnt.health,
@@ -42,7 +44,7 @@ namespace Oxide.Plugins.RustWebAdminManagers
                         }
                     });
 
-                    if (list.Count >= 200) break; // Cap at 200 items for API responsiveness
+                    if (list.Count >= 150) break; // Cap at 150 items for API responsiveness
                 }
             }
 

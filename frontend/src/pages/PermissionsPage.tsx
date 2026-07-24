@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Title, Card, Stack, TextInput, Select, Button, Group, Table, Badge, Text, ActionIcon, Alert } from '@mantine/core';
+import { notifications } from '@mantine/notifications';
 import { IconShieldCheck, IconUserPlus, IconTrash, IconKey } from '@tabler/icons-react';
 import { ApiClient } from '../api/client';
 
@@ -55,8 +56,17 @@ export const PermissionsPage: React.FC = () => {
       setCreatedNotice({ username: res.username, tempPass: res.generatedPassword });
       setNewUsername('');
       fetchAccounts();
+      notifications.show({
+        title: 'Account Created',
+        message: `Web Admin account '${res.username}' created successfully.`,
+        color: 'green',
+      });
     } catch (err: any) {
-      alert(err.message || 'Failed to create account');
+      notifications.show({
+        title: 'Account Creation Failed',
+        message: err.message || 'Failed to create account',
+        color: 'red',
+      });
     }
   };
 
@@ -69,8 +79,17 @@ export const PermissionsPage: React.FC = () => {
         body: JSON.stringify({ username }),
       });
       fetchAccounts();
+      notifications.show({
+        title: 'Account Deleted',
+        message: `Admin account '${username}' removed.`,
+        color: 'yellow',
+      });
     } catch (err: any) {
-      alert(err.message || 'Failed to delete account');
+      notifications.show({
+        title: 'Deletion Failed',
+        message: err.message || 'Failed to delete account',
+        color: 'red',
+      });
     }
   };
 
@@ -80,9 +99,17 @@ export const PermissionsPage: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({ command: `oxide.grant group ${group} ${permission}` }),
       });
-      alert(`Granted ${permission} to group ${group}`);
+      notifications.show({
+        title: 'Permission Granted',
+        message: `Granted ${permission} to group ${group}`,
+        color: 'green',
+      });
     } catch (err: any) {
-      alert(err.message);
+      notifications.show({
+        title: 'Permission Grant Failed',
+        message: err.message || 'Action failed',
+        color: 'red',
+      });
     }
   };
 
