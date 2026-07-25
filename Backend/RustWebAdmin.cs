@@ -155,10 +155,36 @@ namespace Oxide.Plugins
             public string Details { get; set; }
         }
 
+        private static string HashPassword(string rawPassword)
+        {
+            if (string.IsNullOrEmpty(rawPassword)) return string.Empty;
+            if (rawPassword.StartsWith("sha256$")) return rawPassword;
+            using (var sha256 = SHA256.Create())
+            {
+                byte[] bytes = sha256.ComputeHash(Encoding.UTF8.GetBytes(rawPassword + "_RustWebAdmin_Salt_2026_"));
+                StringBuilder builder = new StringBuilder("sha256$");
+                for (int i = 0; i < bytes.Length; i++)
+                {
+                    builder.Append(bytes[i].ToString("x2"));
+                }
+                return builder.ToString();
+            }
+        }
+
+        private static bool VerifyPassword(string inputPassword, string storedHashOrPlaintext)
+        {
+            if (string.IsNullOrEmpty(storedHashOrPlaintext)) return false;
+            if (storedHashOrPlaintext.StartsWith("sha256$"))
+            {
+                return HashPassword(inputPassword).Equals(storedHashOrPlaintext, StringComparison.OrdinalIgnoreCase);
+            }
+            return storedHashOrPlaintext == inputPassword;
+        }
+
         protected override void LoadDefaultConfig()
         {
             var cfg = new PluginConfig();
-            cfg.Accounts.Add(new AdminAccount { Username = "dream", Password = "dream123", Role = "SuperAdmin", RequirePasswordChange = true });
+            cfg.Accounts.Add(new AdminAccount { Username = "dream", Password = HashPassword("dream123"), Role = "SuperAdmin", RequirePasswordChange = true });
             Config.WriteObject(cfg, true);
         }
 
@@ -186,8 +212,24 @@ namespace Oxide.Plugins
             if (_config == null || _config.Accounts == null || _config.Accounts.Count == 0)
             {
                 _config = new PluginConfig();
-                _config.Accounts.Add(new AdminAccount { Username = "dream", Password = "dream123", Role = "SuperAdmin", RequirePasswordChange = true });
+                _config.Accounts.Add(new AdminAccount { Username = "dream", Password = HashPassword("dream123"), Role = "SuperAdmin", RequirePasswordChange = true });
                 SavePluginConfig();
+            }
+            else
+            {
+                bool configMigrated = false;
+                foreach (var acc in _config.Accounts)
+                {
+                    if (!string.IsNullOrEmpty(acc.Password) && !acc.Password.StartsWith("sha256$"))
+                    {
+                        acc.Password = HashPassword(acc.Password);
+                        configMigrated = true;
+                    }
+                }
+                if (configMigrated)
+                {
+                    SavePluginConfig();
+                }
             }
 
             try
@@ -364,7 +406,7 @@ namespace Oxide.Plugins
                 var req = Newtonsoft.Json.JsonConvert.DeserializeObject<Dictionary<string, string>>(body);
                 if (req != null && req.TryGetValue("username", out var u) && req.TryGetValue("password", out var p))
                 {
-                    AdminAccount match = _config.Accounts.Find(a => a.Username.Equals(u, StringComparison.OrdinalIgnoreCase) && a.Password == p);
+                    AdminAccount match = _config.Accounts.Find(a => a.Username.Equals(u, StringComparison.OrdinalIgnoreCase) && VerifyPassword(p, a.Password));
                     if (match != null)
                     {
                         ClearFailedLogins(clientIp);
@@ -456,7 +498,7 @@ namespace Oxide.Plugins
                         if (acc != null)
                         {
                             acc.Username = newU;
-                            acc.Password = newP;
+                            acc.Password = HashPassword(newP);
                             acc.RequirePasswordChange = false;
                             session.Username = newU;
                             SavePluginConfig();
@@ -502,7 +544,7 @@ namespace Oxide.Plugins
                         var newAcc = new AdminAccount
                         {
                             Username = u,
-                            Password = randomPass,
+                            Password = HashPassword(randomPass),
                             Role = string.IsNullOrEmpty(r) ? "Moderator" : r,
                             RequirePasswordChange = true,
                             CreatedAt = DateTime.UtcNow
